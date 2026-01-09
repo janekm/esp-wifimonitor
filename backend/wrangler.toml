@@ -1,0 +1,8 @@
+name = "wifimonitor"
+main = "src/index.ts"
+compatibility_date = "2024-06-20"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "wifimonitor-db"
+database_id = "d88b05b9-cec4-4b54-90da-8dc365c53197"

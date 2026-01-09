@@ -1,0 +1,19 @@
+{
+  "name": "wifimonitor-backend",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "db:migrate": "wrangler d1 execute wifimonitor-db --local --file=./schema.sql",
+    "db:migrate:prod": "wrangler d1 execute wifimonitor-db --file=./schema.sql"
+  },
+  "dependencies": {
+    "hono": "^4.4.0"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "^4.20240620.0",
+    "typescript": "^5.4.5",
+    "wrangler": "^3.60.0"
+  }
+}
