@@ -12,20 +12,22 @@
 #define LCD_PIN_RST    34
 #define LCD_PIN_BL     16
 
-// LCD parameters
-#define LCD_H_RES      128
-#define LCD_V_RES      128
+// LCD parameters (actual visible area is slightly larger than 128x128)
+#define LCD_H_RES      129
+#define LCD_V_RES      130
 #define LCD_PIXEL_CLK_HZ (40 * 1000 * 1000)
 
 // Colors (RGB565)
-#define COLOR_BLACK    0x0000
-#define COLOR_WHITE    0xFFFF
-#define COLOR_RED      0xF800
-#define COLOR_GREEN    0x07E0
-#define COLOR_BLUE     0x001F
-#define COLOR_YELLOW   0xFFE0
-#define COLOR_CYAN     0x07FF
-#define COLOR_MAGENTA  0xF81F
+#define COLOR_BLACK      0x0000
+#define COLOR_WHITE      0xFFFF
+#define COLOR_RED        0xF800
+#define COLOR_GREEN      0x07E0
+#define COLOR_BLUE       0x001F
+#define COLOR_YELLOW     0xFFE0
+#define COLOR_CYAN       0x07FF
+#define COLOR_MAGENTA    0xF81F
+#define COLOR_DARK_GREEN 0x0320  // Dark green for success state
+#define COLOR_DARK_RED   0x3800  // Dark red for failure state
 
 /**
  * Initialize the display
@@ -112,6 +114,23 @@ void graph_free(graph_t *graph);
 void graph_push_values(graph_t *graph, uint8_t value1, uint8_t value2);
 
 /**
- * Draw the graph to the display
+ * Draw the graph to the framebuffer (call display_flush after)
  */
 void graph_draw(graph_t *graph);
+
+/**
+ * Update the graph's background color (for status indication)
+ */
+void graph_set_bg_color(graph_t *graph, uint16_t bg_color);
+
+/**
+ * Flush the framebuffer to the display via DMA
+ * Call this once per frame after all drawing is complete
+ */
+void display_flush(void);
+
+/**
+ * Get a pointer to the framebuffer for direct pixel manipulation
+ * Pixels are RGB565, byte-swapped for SPI
+ */
+uint16_t* display_get_framebuffer(void);

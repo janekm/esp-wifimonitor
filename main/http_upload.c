@@ -1,5 +1,6 @@
 #include "http_upload.h"
 #include "config.h"
+#include "time_sync.h"
 #include "esp_http_client.h"
 #include "esp_crt_bundle.h"
 #include "esp_log.h"
@@ -77,22 +78,50 @@ upload_result_t http_upload_stats(const period_stats_t *stats)
         return UPLOAD_ERR_PARSE;
     }
 
-    cJSON_AddNumberToObject(root, "timestamp", (double)stats->timestamp);
+    // Convert timestamp from uptime to real Unix time if possible
+    int64_t timestamp = stats->timestamp;
+    if (timestamp < 31536000000LL) {  // Looks like uptime (< 1 year in ms)
+        timestamp = time_sync_uptime_to_real(timestamp);
+    }
+    cJSON_AddNumberToObject(root, "timestamp", (double)timestamp);
     cJSON_AddNumberToObject(root, "period_seconds", 30);
-    cJSON_AddNumberToObject(root, "total_pings", stats->total_pings);
-    cJSON_AddNumberToObject(root, "successful_pings", stats->successful_pings);
 
-    double success_rate = stats->total_pings > 0
-        ? (double)stats->successful_pings / stats->total_pings
-        : 0.0;
-    cJSON_AddNumberToObject(root, "success_rate", success_rate);
+    // Gateway stats
+    cJSON *gateway = cJSON_CreateObject();
+    if (gateway) {
+        cJSON_AddNumberToObject(gateway, "total_pings", stats->gateway.total_pings);
+        cJSON_AddNumberToObject(gateway, "successful_pings", stats->gateway.successful_pings);
+        double gw_rate = stats->gateway.total_pings > 0
+            ? (double)stats->gateway.successful_pings / stats->gateway.total_pings
+            : 0.0;
+        cJSON_AddNumberToObject(gateway, "success_rate", gw_rate);
+        cJSON *gw_latency = cJSON_CreateObject();
+        if (gw_latency) {
+            cJSON_AddNumberToObject(gw_latency, "min_ms", stats->gateway.min_latency_ms);
+            cJSON_AddNumberToObject(gw_latency, "max_ms", stats->gateway.max_latency_ms);
+            cJSON_AddNumberToObject(gw_latency, "avg_ms", stats->gateway.avg_latency_ms);
+            cJSON_AddItemToObject(gateway, "latency", gw_latency);
+        }
+        cJSON_AddItemToObject(root, "gateway", gateway);
+    }
 
-    cJSON *latency = cJSON_CreateObject();
-    if (latency) {
-        cJSON_AddNumberToObject(latency, "min_ms", stats->min_latency_ms);
-        cJSON_AddNumberToObject(latency, "max_ms", stats->max_latency_ms);
-        cJSON_AddNumberToObject(latency, "avg_ms", stats->avg_latency_ms);
-        cJSON_AddItemToObject(root, "latency", latency);
+    // Internet stats
+    cJSON *internet = cJSON_CreateObject();
+    if (internet) {
+        cJSON_AddNumberToObject(internet, "total_pings", stats->internet.total_pings);
+        cJSON_AddNumberToObject(internet, "successful_pings", stats->internet.successful_pings);
+        double inet_rate = stats->internet.total_pings > 0
+            ? (double)stats->internet.successful_pings / stats->internet.total_pings
+            : 0.0;
+        cJSON_AddNumberToObject(internet, "success_rate", inet_rate);
+        cJSON *inet_latency = cJSON_CreateObject();
+        if (inet_latency) {
+            cJSON_AddNumberToObject(inet_latency, "min_ms", stats->internet.min_latency_ms);
+            cJSON_AddNumberToObject(inet_latency, "max_ms", stats->internet.max_latency_ms);
+            cJSON_AddNumberToObject(inet_latency, "avg_ms", stats->internet.avg_latency_ms);
+            cJSON_AddItemToObject(internet, "latency", inet_latency);
+        }
+        cJSON_AddItemToObject(root, "internet", internet);
     }
 
     char *json_str = cJSON_PrintUnformatted(root);

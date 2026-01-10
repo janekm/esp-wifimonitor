@@ -2,6 +2,11 @@ name = "wifimonitor"
 main = "src/index.ts"
 compatibility_date = "2024-06-20"
 
+# Import HTML files as text
+[[rules]]
+type = "Text"
+globs = ["**/*.html"]
+
 [[d1_databases]]
 binding = "DB"
 database_name = "wifimonitor-db"

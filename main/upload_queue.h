@@ -4,7 +4,7 @@
 #include "esp_err.h"
 #include <stddef.h>
 
-#define UPLOAD_QUEUE_MAX_ENTRIES 100  // ~50 minutes of data at 30s intervals
+#define UPLOAD_QUEUE_MAX_ENTRIES 800  // ~6.6 hours of data at 30s intervals
 
 /**
  * Queue entry with stats and retry metadata
@@ -15,7 +15,7 @@ typedef struct {
 } queue_entry_t;
 
 /**
- * Initialize the upload queue (uses NVS for persistence)
+ * Initialize the upload queue (in-memory ring buffer)
  * @return ESP_OK on success
  */
 esp_err_t upload_queue_init(void);
@@ -56,3 +56,11 @@ esp_err_t upload_queue_mark_retry(void);
  * @return Number of entries
  */
 size_t upload_queue_count(void);
+
+/**
+ * Adjust all queued timestamps from uptime to real Unix time
+ * Should be called once when SNTP synchronizes
+ * @param boot_time_ms Unix timestamp (ms) when device booted
+ * @return Number of entries adjusted
+ */
+size_t upload_queue_adjust_timestamps(int64_t boot_time_ms);

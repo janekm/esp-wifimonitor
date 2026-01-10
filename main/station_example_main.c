@@ -27,6 +27,8 @@
 #include "upload_queue.h"
 #include "http_upload.h"
 #include "upload_task.h"
+#include "time_sync.h"
+#include "esp_heap_caps.h"
 
 /* The examples use WiFi configuration that you can set via project configuration menu
 
@@ -81,10 +83,13 @@ static int s_retry_num = 0;
 // Callback when a 30-second stats period completes
 static void on_period_complete(const period_stats_t *stats)
 {
-    ESP_LOGI(TAG, "Period complete: %lu/%lu pings, avg %lu ms",
-             (unsigned long)stats->successful_pings,
-             (unsigned long)stats->total_pings,
-             (unsigned long)stats->avg_latency_ms);
+    ESP_LOGI(TAG, "Period: GW=%lu/%lu (%lums), INET=%lu/%lu (%lums)",
+             (unsigned long)stats->gateway.successful_pings,
+             (unsigned long)stats->gateway.total_pings,
+             (unsigned long)stats->gateway.avg_latency_ms,
+             (unsigned long)stats->internet.successful_pings,
+             (unsigned long)stats->internet.total_pings,
+             (unsigned long)stats->internet.avg_latency_ms);
 
     // Push to upload queue
     esp_err_t err = upload_queue_push(stats);
@@ -164,6 +169,10 @@ void wifi_init_sta(void)
     ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &wifi_config) );
     ESP_ERROR_CHECK(esp_wifi_start() );
 
+    // Disable WiFi power save for more reliable ping responses
+    ESP_ERROR_CHECK(esp_wifi_set_ps(WIFI_PS_NONE));
+    ESP_LOGI(TAG, "WiFi power save disabled");
+
     ESP_LOGI(TAG, "wifi_init_sta finished.");
 
     /* Waiting until either the connection is established (WIFI_CONNECTED_BIT) or connection failed for the maximum
@@ -190,32 +199,144 @@ void wifi_init_sta(void)
 // Graph task data
 static graph_t g_graph;
 
+// Connectivity history for block display
+// Values: 0 = no data (black), 1 = fail (red), 2 = success (green/yellow)
+#define CONN_HISTORY_LEN 129  // One pixel per column, full display width
+#define CONN_NO_DATA 0
+#define CONN_FAIL    1
+#define CONN_SUCCESS 2
+static uint8_t gw_conn_history[CONN_HISTORY_LEN];
+static uint8_t inet_conn_history[CONN_HISTORY_LEN];
+static uint32_t last_gw_sent = 0;
+static uint32_t last_inet_sent = 0;
+
+// Draw connectivity row directly to framebuffer
+static void draw_conn_row(int y, uint8_t *history, uint16_t ok_color, uint16_t bg_color)
+{
+    // Swap colors for SPI transfer (cast to avoid integer promotion warnings)
+    uint16_t ok_swapped = (uint16_t)((ok_color >> 8) | (ok_color << 8));
+    uint16_t red_swapped = (uint16_t)((COLOR_RED >> 8) | (COLOR_RED << 8));
+    uint16_t bg_swapped = (uint16_t)((bg_color >> 8) | (bg_color << 8));
+
+    uint16_t *fb = display_get_framebuffer();
+
+    // Draw 3 rows of the connectivity block directly to framebuffer
+    for (int row = 0; row < 3; row++) {
+        int fb_y = y + row;
+        if (fb_y < 0 || fb_y >= LCD_V_RES) continue;
+
+        uint16_t *dst = &fb[fb_y * LCD_H_RES];  // Start at x=0, full width
+        for (int i = 0; i < CONN_HISTORY_LEN; i++) {
+            uint8_t val = history[i];
+            if (val == CONN_SUCCESS) {
+                dst[i] = ok_swapped;
+            } else if (val == CONN_FAIL) {
+                dst[i] = red_swapped;
+            } else {
+                dst[i] = bg_swapped;  // No data yet
+            }
+        }
+    }
+}
+
 static void graph_task(void *pvParameters)
 {
     // Wait a bit for ping to start collecting data
     vTaskDelay(pdMS_TO_TICKS(2000));
 
-    while (1) {
-        // Get ping statistics
-        uint8_t success_ratio = ping_get_success_ratio_u8();
-        uint8_t latency = ping_get_latency_u8();
+    int heap_log_counter = 0;
 
-        // Push values and redraw
-        // Line 1 (green): Success ratio (255 = 100% success)
-        // Line 2 (yellow): Latency (255 = low latency, 0 = high latency)
-        graph_push_values(&g_graph, success_ratio, latency);
+    // Connectivity history starts as all zeros (CONN_NO_DATA) - static initialization
+
+    while (1) {
+        // Get ping statistics for both targets
+        ping_stats_t gw_stats, inet_stats;
+        ping_get_stats(PING_TARGET_GATEWAY, &gw_stats);
+        ping_get_stats(PING_TARGET_INTERNET, &inet_stats);
+
+        // Determine status background color based on connectivity
+        // Dark green if both succeed, dark red if either fails
+        uint16_t status_bg = (gw_stats.last_success && inet_stats.last_success)
+                             ? COLOR_DARK_GREEN : COLOR_DARK_RED;
+
+        // Update graph background to match status
+        graph_set_bg_color(&g_graph, status_bg);
+
+        // Get latency values for graph (inverted: low latency = high value)
+        uint8_t gw_latency = ping_get_latency_u8(PING_TARGET_GATEWAY);
+        uint8_t inet_latency = ping_get_latency_u8(PING_TARGET_INTERNET);
+
+        // Push latency values to graph (this scrolls the graph left)
+        graph_push_values(&g_graph, gw_latency, inet_latency);
         graph_draw(&g_graph);
 
-        // Update stats display
-        ping_stats_t stats;
-        ping_get_stats(&stats);
+        // Scroll connectivity history left (same rate as graph)
+        memmove(gw_conn_history, gw_conn_history + 1, CONN_HISTORY_LEN - 1);
+        memmove(inet_conn_history, inet_conn_history + 1, CONN_HISTORY_LEN - 1);
 
-        char buf[32];
-        snprintf(buf, sizeof(buf), "Ping:%3lums %lu/%lu",
-                 (unsigned long)stats.avg_time_ms,
-                 (unsigned long)stats.received,
-                 (unsigned long)stats.sent);
-        display_draw_string(4, 4, buf, COLOR_CYAN, COLOR_BLACK);
+        // Set rightmost entry based on latest ping result
+        // Update when new ping arrives, otherwise keep as no-data
+        if (gw_stats.sent > last_gw_sent) {
+            gw_conn_history[CONN_HISTORY_LEN - 1] = gw_stats.last_success ? CONN_SUCCESS : CONN_FAIL;
+            last_gw_sent = gw_stats.sent;
+        } else {
+            gw_conn_history[CONN_HISTORY_LEN - 1] = CONN_NO_DATA;
+        }
+
+        if (inet_stats.sent > last_inet_sent) {
+            inet_conn_history[CONN_HISTORY_LEN - 1] = inet_stats.last_success ? CONN_SUCCESS : CONN_FAIL;
+            last_inet_sent = inet_stats.sent;
+        } else {
+            inet_conn_history[CONN_HISTORY_LEN - 1] = CONN_NO_DATA;
+        }
+
+        // Build header text first (before any drawing)
+        char buf[20];
+        if (gw_stats.last_success && inet_stats.last_success) {
+            snprintf(buf, sizeof(buf), "GW:%3lu IN:%3lu",
+                     (unsigned long)gw_stats.last_time_ms,
+                     (unsigned long)inet_stats.last_time_ms);
+        } else if (gw_stats.last_success) {
+            snprintf(buf, sizeof(buf), "GW:%3lu IN: NA",
+                     (unsigned long)gw_stats.last_time_ms);
+        } else if (inet_stats.last_success) {
+            snprintf(buf, sizeof(buf), "GW: NA IN:%3lu",
+                     (unsigned long)inet_stats.last_time_ms);
+        } else {
+            snprintf(buf, sizeof(buf), "GW: NA IN: NA");
+        }
+
+        // Draw everything in one pass to minimize flicker:
+        // 1. Header area (y=0-19)
+        display_fill_rect(0, 0, 129, 4, status_bg);      // Top row above text
+        display_draw_string(4, 4, buf, COLOR_WHITE, status_bg);
+        display_fill_rect(0, 4, 4, 8, status_bg);        // Left of text
+        display_fill_rect(108, 4, 21, 8, status_bg);     // Right of text
+        display_fill_rect(0, 12, 129, 8, status_bg);     // Below text row
+
+        // 2. Graph area (y=20-104) - graph_draw fills full width (0-128)
+
+        // 3. Bottom area - fill gaps, then draw conn rows on top
+        display_fill_rect(0, 105, 129, 5, status_bg);    // Gap above conn rows
+        draw_conn_row(110, gw_conn_history, COLOR_GREEN, status_bg);
+        display_fill_rect(0, 113, 129, 1, status_bg);    // Gap between rows
+        draw_conn_row(114, inet_conn_history, COLOR_YELLOW, status_bg);
+        display_fill_rect(0, 117, 129, 13, status_bg);   // Bottom gap (to y=130)
+
+        // 4. Flush framebuffer to display in single DMA transfer
+        display_flush();
+
+        // Log heap status every 10 seconds (50 iterations at 200ms)
+        if (++heap_log_counter >= 50) {
+            heap_log_counter = 0;
+            ESP_LOGI(TAG, "Heap: free=%lu, min=%lu, GW=%lu/%lu, INET=%lu/%lu",
+                     (unsigned long)esp_get_free_heap_size(),
+                     (unsigned long)esp_get_minimum_free_heap_size(),
+                     (unsigned long)gw_stats.received,
+                     (unsigned long)gw_stats.sent,
+                     (unsigned long)inet_stats.received,
+                     (unsigned long)inet_stats.sent);
+        }
 
         vTaskDelay(pdMS_TO_TICKS(200));  // 5 FPS update rate
     }
@@ -249,36 +370,49 @@ void app_main(void)
     ESP_ERROR_CHECK(display_init());
     display_fill(COLOR_BLACK);
 
+    // Initialize graph (full width, height adjusted to leave room for connectivity blocks at y=110, y=114)
+    graph_init(&g_graph, 0, 20, 129, 85, COLOR_GREEN, COLOR_YELLOW, COLOR_BLACK, 0x2104);
+
     // Draw initial title (will be overwritten with stats)
     display_draw_string(4, 4, "Connecting...", COLOR_CYAN, COLOR_BLACK);
+    display_flush();
 
-    // Initialize graph (below title, with margins)
-    // Line 1: Green = Success ratio
-    // Line 2: Yellow = Latency (inverted: high = good)
-    graph_init(&g_graph, 4, 20, 120, 90, COLOR_GREEN, COLOR_YELLOW, COLOR_BLACK, 0x2104);
-    graph_draw(&g_graph);
-
-    // Draw legend at bottom
-    display_draw_string(4, 112, "OK", COLOR_GREEN, COLOR_BLACK);
-    display_draw_string(28, 112, "Lat", COLOR_YELLOW, COLOR_BLACK);
-
-    ESP_LOGI(TAG, "Display initialized with graph");
+    ESP_LOGI(TAG, "Display initialized");
 
     // Connect to WiFi first
     ESP_LOGI(TAG, "ESP_WIFI_MODE_STA");
     wifi_init_sta();
+
+    // Initialize SNTP time synchronization
+    ESP_ERROR_CHECK(time_sync_init());
+
+    // Wait for time synchronization (up to 10 seconds)
+    // This ensures we have accurate timestamps before starting uploads
+    if (time_sync_wait(10000)) {
+        // Adjust any queued timestamps from uptime to real Unix time
+        int64_t boot_time = time_sync_get_boot_time_ms();
+        if (boot_time > 0) {
+            size_t adjusted = upload_queue_adjust_timestamps(boot_time);
+            if (adjusted > 0) {
+                ESP_LOGI(TAG, "Adjusted %d queued entries to real timestamps", (int)adjusted);
+            }
+        }
+    } else {
+        ESP_LOGW(TAG, "Time sync timeout - uploads will use relative timestamps");
+    }
 
     // Start upload task (will wait for WiFi connection)
     ESP_ERROR_CHECK(upload_task_start());
 
     // Wait for network stack to stabilize
     ESP_LOGI(TAG, "Waiting for network to stabilize...");
-    vTaskDelay(pdMS_TO_TICKS(2000));
+    vTaskDelay(pdMS_TO_TICKS(1000));
 
-    // Start ping after WiFi is connected (ping Google DNS for internet connectivity)
-    ESP_LOGI(TAG, "Starting ping to 8.8.8.8");
-    ESP_ERROR_CHECK(ping_init("8.8.8.8"));
+    // Start dual-target ping after WiFi is connected
+    // Gateway is auto-detected, 8.8.8.8 (Google DNS) for internet connectivity
+    ESP_LOGI(TAG, "Starting dual-target ping (gateway + 8.8.8.8)");
+    ESP_ERROR_CHECK(ping_init_dual("8.8.8.8"));
 
-    // Start graph update task
-    xTaskCreate(graph_task, "graph_task", 4096, NULL, 5, NULL);
+    // Start graph update task (6KB stack for graph operations)
+    xTaskCreate(graph_task, "graph_task", 6144, NULL, 5, NULL);
 }

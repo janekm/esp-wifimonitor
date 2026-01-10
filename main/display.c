@@ -9,6 +9,21 @@ static const char *TAG = "display";
 
 static esp_lcd_panel_handle_t panel_handle = NULL;
 
+// Full-screen framebuffer for double-buffering (32KB)
+static uint16_t s_framebuffer[LCD_H_RES * LCD_V_RES] __attribute__((aligned(4)));
+
+// Helper to swap bytes for RGB565 SPI transfer
+static inline uint16_t swap16(uint16_t color) {
+    return (color >> 8) | (color << 8);
+}
+
+// Set a pixel in the framebuffer (already swapped color)
+static inline void fb_set_pixel(int x, int y, uint16_t swapped_color) {
+    if (x >= 0 && x < LCD_H_RES && y >= 0 && y < LCD_V_RES) {
+        s_framebuffer[y * LCD_H_RES + x] = swapped_color;
+    }
+}
+
 // Simple 8x8 font (ASCII 32-127)
 static const uint8_t font8x8[][8] = {
     {0x00,0x00,0x00,0x00,0x00,0x00,0x00,0x00}, // Space
@@ -147,7 +162,7 @@ esp_err_t display_init(void)
     // Initialize ST7789 panel
     esp_lcd_panel_dev_config_t panel_config = {
         .reset_gpio_num = LCD_PIN_RST,
-        .rgb_ele_order = LCD_RGB_ELEMENT_ORDER_RGB,
+        .rgb_ele_order = LCD_RGB_ELEMENT_ORDER_BGR,
         .bits_per_pixel = 16,
     };
     ESP_ERROR_CHECK(esp_lcd_new_panel_st7789(io_handle, &panel_config, &panel_handle));
@@ -161,11 +176,17 @@ esp_err_t display_init(void)
     ESP_ERROR_CHECK(esp_lcd_panel_swap_xy(panel_handle, true));
     ESP_ERROR_CHECK(esp_lcd_panel_mirror(panel_handle, true, false));
 
-    // Set gap offset for 128x128 display in ST7789 (which has 240x320 internal buffer)
-    ESP_ERROR_CHECK(esp_lcd_panel_set_gap(panel_handle, 2, 3));
+    // Set gap offset - try (0,0) since previous (2,3) left garbage at top/left edges
+    ESP_ERROR_CHECK(esp_lcd_panel_set_gap(panel_handle, 0, 0));
 
     // Turn on display
     ESP_ERROR_CHECK(esp_lcd_panel_disp_on_off(panel_handle, true));
+
+    // Initialize framebuffer to black and flush to clear any garbage on screen
+    for (int i = 0; i < LCD_H_RES * LCD_V_RES; i++) {
+        s_framebuffer[i] = 0;  // Black in RGB565
+    }
+    esp_lcd_panel_draw_bitmap(panel_handle, 0, 0, LCD_H_RES, LCD_V_RES, s_framebuffer);
 
     ESP_LOGI(TAG, "Display initialized successfully");
     return ESP_OK;
@@ -173,25 +194,10 @@ esp_err_t display_init(void)
 
 void display_fill(uint16_t color)
 {
-    // Allocate buffer for one line
-    uint16_t *line_buf = heap_caps_malloc(LCD_H_RES * sizeof(uint16_t), MALLOC_CAP_DMA);
-    if (!line_buf) {
-        ESP_LOGE(TAG, "Failed to allocate line buffer");
-        return;
+    uint16_t swapped = swap16(color);
+    for (int i = 0; i < LCD_H_RES * LCD_V_RES; i++) {
+        s_framebuffer[i] = swapped;
     }
-
-    // Swap bytes for SPI transmission (big-endian)
-    uint16_t swapped = (color >> 8) | (color << 8);
-    for (int i = 0; i < LCD_H_RES; i++) {
-        line_buf[i] = swapped;
-    }
-
-    // Draw line by line
-    for (int y = 0; y < LCD_V_RES; y++) {
-        esp_lcd_panel_draw_bitmap(panel_handle, 0, y, LCD_H_RES, y + 1, line_buf);
-    }
-
-    free(line_buf);
 }
 
 static void draw_char(int x, int y, char c, uint16_t fg_color, uint16_t bg_color)
@@ -199,22 +205,22 @@ static void draw_char(int x, int y, char c, uint16_t fg_color, uint16_t bg_color
     if (c < 32 || c > 126) c = '?';
 
     const uint8_t *glyph = font8x8[c - 32];
-    uint16_t char_buf[8 * 8];
 
     // Swap bytes for SPI
-    uint16_t fg_swapped = (fg_color >> 8) | (fg_color << 8);
-    uint16_t bg_swapped = (bg_color >> 8) | (bg_color << 8);
+    uint16_t fg_swapped = swap16(fg_color);
+    uint16_t bg_swapped = swap16(bg_color);
 
     for (int row = 0; row < 8; row++) {
+        int py = y + row;
+        if (py < 0 || py >= LCD_V_RES) continue;
+
         uint8_t line = glyph[row];
         for (int col = 0; col < 8; col++) {
-            char_buf[row * 8 + col] = (line & (1 << col)) ? fg_swapped : bg_swapped;
-        }
-    }
+            int px = x + col;
+            if (px < 0 || px >= LCD_H_RES) continue;
 
-    // Clip to screen bounds
-    if (x >= 0 && x + 8 <= LCD_H_RES && y >= 0 && y + 8 <= LCD_V_RES) {
-        esp_lcd_panel_draw_bitmap(panel_handle, x, y, x + 8, y + 8, char_buf);
+            s_framebuffer[py * LCD_H_RES + px] = (line & (1 << col)) ? fg_swapped : bg_swapped;
+        }
     }
 }
 
@@ -241,8 +247,7 @@ esp_lcd_panel_handle_t display_get_panel(void)
 void display_draw_pixel(int x, int y, uint16_t color)
 {
     if (x < 0 || x >= LCD_H_RES || y < 0 || y >= LCD_V_RES) return;
-    uint16_t swapped = (color >> 8) | (color << 8);
-    esp_lcd_panel_draw_bitmap(panel_handle, x, y, x + 1, y + 1, &swapped);
+    s_framebuffer[y * LCD_H_RES + x] = swap16(color);
 }
 
 void display_draw_hline(int x, int y, int width, uint16_t color)
@@ -252,14 +257,11 @@ void display_draw_hline(int x, int y, int width, uint16_t color)
     if (x + width > LCD_H_RES) width = LCD_H_RES - x;
     if (width <= 0) return;
 
-    uint16_t *buf = heap_caps_malloc(width * sizeof(uint16_t), MALLOC_CAP_DMA);
-    if (!buf) return;
-
-    uint16_t swapped = (color >> 8) | (color << 8);
-    for (int i = 0; i < width; i++) buf[i] = swapped;
-
-    esp_lcd_panel_draw_bitmap(panel_handle, x, y, x + width, y + 1, buf);
-    free(buf);
+    uint16_t swapped = swap16(color);
+    uint16_t *row = &s_framebuffer[y * LCD_H_RES + x];
+    for (int i = 0; i < width; i++) {
+        row[i] = swapped;
+    }
 }
 
 void display_draw_vline(int x, int y, int height, uint16_t color)
@@ -269,14 +271,10 @@ void display_draw_vline(int x, int y, int height, uint16_t color)
     if (y + height > LCD_V_RES) height = LCD_V_RES - y;
     if (height <= 0) return;
 
-    uint16_t *buf = heap_caps_malloc(height * sizeof(uint16_t), MALLOC_CAP_DMA);
-    if (!buf) return;
-
-    uint16_t swapped = (color >> 8) | (color << 8);
-    for (int i = 0; i < height; i++) buf[i] = swapped;
-
-    esp_lcd_panel_draw_bitmap(panel_handle, x, y, x + 1, y + height, buf);
-    free(buf);
+    uint16_t swapped = swap16(color);
+    for (int i = 0; i < height; i++) {
+        s_framebuffer[(y + i) * LCD_H_RES + x] = swapped;
+    }
 }
 
 void display_fill_rect(int x, int y, int width, int height, uint16_t color)
@@ -288,21 +286,13 @@ void display_fill_rect(int x, int y, int width, int height, uint16_t color)
     if (y + height > LCD_V_RES) height = LCD_V_RES - y;
     if (width <= 0 || height <= 0) return;
 
-    uint16_t *line_buf = heap_caps_malloc(width * sizeof(uint16_t), MALLOC_CAP_DMA);
-    if (!line_buf) return;
-
-    uint16_t swapped = (color >> 8) | (color << 8);
-    for (int i = 0; i < width; i++) line_buf[i] = swapped;
-
+    uint16_t swapped = swap16(color);
     for (int row = y; row < y + height; row++) {
-        esp_lcd_panel_draw_bitmap(panel_handle, x, row, x + width, row + 1, line_buf);
+        uint16_t *row_ptr = &s_framebuffer[row * LCD_H_RES + x];
+        for (int i = 0; i < width; i++) {
+            row_ptr[i] = swapped;
+        }
     }
-    free(line_buf);
-}
-
-// Helper to swap bytes for RGB565 SPI transfer
-static inline uint16_t swap16(uint16_t color) {
-    return (color >> 8) | (color << 8);
 }
 
 void graph_init(graph_t *graph, int x, int y, int width, int height,
@@ -317,8 +307,8 @@ void graph_init(graph_t *graph, int x, int y, int width, int height,
     graph->line2_color = swap16(line2_color);
     graph->bg_color = swap16(bg_color);
     graph->grid_color = swap16(grid_color);
-    graph->last_value1 = 128;
-    graph->last_value2 = 128;
+    graph->last_value1 = 0;  // 0 = no data initially
+    graph->last_value2 = 0;
     graph->grid_offset = 0;
 
     // Allocate framebuffer
@@ -349,17 +339,32 @@ void graph_push_values(graph_t *graph, uint8_t value1, uint8_t value2)
         memmove(row, row + 1, (graph->width - 1) * sizeof(uint16_t));
     }
 
-    // Calculate Y positions for line 1 (e.g., success ratio)
-    int y1_prev = graph->height - 1 - (graph->last_value1 * (graph->height - 1)) / 255;
-    int y1_curr = graph->height - 1 - (value1 * (graph->height - 1)) / 255;
-    int y1min = (y1_prev < y1_curr) ? y1_prev : y1_curr;
-    int y1max = (y1_prev > y1_curr) ? y1_prev : y1_curr;
+    // Calculate Y positions for line 1 - only if both current and previous have data
+    // Value 0 means "no data" (ping timeout)
+    int y1min = -1, y1max = -1;
+    if (value1 > 0 && graph->last_value1 > 0) {
+        int y1_prev = graph->height - 1 - (graph->last_value1 * (graph->height - 1)) / 255;
+        int y1_curr = graph->height - 1 - (value1 * (graph->height - 1)) / 255;
+        y1min = (y1_prev < y1_curr) ? y1_prev : y1_curr;
+        y1max = (y1_prev > y1_curr) ? y1_prev : y1_curr;
+    } else if (value1 > 0) {
+        // Just draw current point (no continuity from previous)
+        int y1_curr = graph->height - 1 - (value1 * (graph->height - 1)) / 255;
+        y1min = y1max = y1_curr;
+    }
 
-    // Calculate Y positions for line 2 (e.g., latency)
-    int y2_prev = graph->height - 1 - (graph->last_value2 * (graph->height - 1)) / 255;
-    int y2_curr = graph->height - 1 - (value2 * (graph->height - 1)) / 255;
-    int y2min = (y2_prev < y2_curr) ? y2_prev : y2_curr;
-    int y2max = (y2_prev > y2_curr) ? y2_prev : y2_curr;
+    // Calculate Y positions for line 2 - only if both current and previous have data
+    int y2min = -1, y2max = -1;
+    if (value2 > 0 && graph->last_value2 > 0) {
+        int y2_prev = graph->height - 1 - (graph->last_value2 * (graph->height - 1)) / 255;
+        int y2_curr = graph->height - 1 - (value2 * (graph->height - 1)) / 255;
+        y2min = (y2_prev < y2_curr) ? y2_prev : y2_curr;
+        y2max = (y2_prev > y2_curr) ? y2_prev : y2_curr;
+    } else if (value2 > 0) {
+        // Just draw current point (no continuity from previous)
+        int y2_curr = graph->height - 1 - (value2 * (graph->height - 1)) / 255;
+        y2min = y2max = y2_curr;
+    }
 
     // Grid tracking
     graph->grid_offset = (graph->grid_offset + 1) % 20;
@@ -379,13 +384,13 @@ void graph_push_values(graph_t *graph, uint8_t value1, uint8_t value2)
             color = graph->grid_color;
         }
 
-        // Line 2 (draw first so line 1 is on top)
-        if (y >= y2min && y <= y2max) {
+        // Line 2 (draw first so line 1 is on top) - skip if no data
+        if (y2min >= 0 && y >= y2min && y <= y2max) {
             color = graph->line2_color;
         }
 
-        // Line 1 (draw on top)
-        if (y >= y1min && y <= y1max) {
+        // Line 1 (draw on top) - skip if no data
+        if (y1min >= 0 && y >= y1min && y <= y1max) {
             color = graph->line1_color;
         }
 
@@ -400,9 +405,59 @@ void graph_draw(graph_t *graph)
 {
     if (!graph->framebuffer) return;
 
-    // Send entire framebuffer in one DMA transfer
-    esp_lcd_panel_draw_bitmap(panel_handle,
-                              graph->x, graph->y,
-                              graph->x + graph->width, graph->y + graph->height,
-                              graph->framebuffer);
+    // Copy graph framebuffer to main display framebuffer
+    for (int row = 0; row < graph->height; row++) {
+        int dst_y = graph->y + row;
+        if (dst_y < 0 || dst_y >= LCD_V_RES) continue;
+
+        uint16_t *src_row = &graph->framebuffer[row * graph->width];
+        uint16_t *dst_row = &s_framebuffer[dst_y * LCD_H_RES + graph->x];
+
+        int copy_width = graph->width;
+        int dst_x = graph->x;
+        if (dst_x < 0) {
+            src_row -= dst_x;
+            copy_width += dst_x;
+            dst_x = 0;
+        }
+        if (dst_x + copy_width > LCD_H_RES) {
+            copy_width = LCD_H_RES - dst_x;
+        }
+        if (copy_width > 0) {
+            memcpy(dst_row, src_row, copy_width * sizeof(uint16_t));
+        }
+    }
+}
+
+void graph_set_bg_color(graph_t *graph, uint16_t bg_color)
+{
+    if (!graph->framebuffer) return;
+
+    uint16_t new_bg = swap16(bg_color);
+    uint16_t old_bg = graph->bg_color;
+
+    if (new_bg == old_bg) return;  // No change needed
+
+    // Replace all old background pixels with new background
+    int total_pixels = graph->width * graph->height;
+    for (int i = 0; i < total_pixels; i++) {
+        if (graph->framebuffer[i] == old_bg) {
+            graph->framebuffer[i] = new_bg;
+        }
+    }
+
+    // Also update grid color to be slightly lighter/darker than new bg
+    graph->bg_color = new_bg;
+    graph->grid_color = swap16(bg_color + 0x1082);  // Slightly lighter grid
+}
+
+void display_flush(void)
+{
+    // Send entire framebuffer to display in one DMA transfer
+    esp_lcd_panel_draw_bitmap(panel_handle, 0, 0, LCD_H_RES, LCD_V_RES, s_framebuffer);
+}
+
+uint16_t* display_get_framebuffer(void)
+{
+    return s_framebuffer;
 }

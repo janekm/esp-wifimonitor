@@ -2,6 +2,7 @@ import { Hono } from 'hono';
 import { cors } from 'hono/cors';
 import { authMiddleware, Env } from './middleware/auth';
 import stats from './routes/stats';
+import dashboardHtml from './dashboard.html';
 
 const app = new Hono<{ Bindings: Env }>();
 
@@ -13,21 +14,19 @@ app.get('/health', (c) => {
   return c.json({ status: 'ok', timestamp: Date.now() });
 });
 
+// Dashboard (no auth required - auth is done client-side)
+app.get('/dashboard', (c) => {
+  return c.html(dashboardHtml);
+});
+
+// Redirect root to dashboard
+app.get('/', (c) => {
+  return c.redirect('/dashboard');
+});
+
 // API routes (auth required)
 app.use('/api/*', authMiddleware);
 app.route('/api/v1/stats', stats);
-
-// Root route
-app.get('/', (c) => {
-  return c.json({
-    name: 'WiFi Monitor Backend',
-    version: '1.0.0',
-    endpoints: {
-      health: '/health',
-      stats: '/api/v1/stats'
-    }
-  });
-});
 
 // 404 handler
 app.notFound((c) => {

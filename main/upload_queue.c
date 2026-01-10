@@ -1,29 +1,34 @@
 #include "upload_queue.h"
-#include "nvs_flash.h"
-#include "nvs.h"
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include <string.h>
-#include <stdio.h>
 
 static const char *TAG = "upload_queue";
 
-#define NVS_NAMESPACE "upload_q"
-#define KEY_HEAD "head"
-#define KEY_TAIL "tail"
-#define KEY_COUNT "count"
-
-// NVS entry format (packed for efficiency)
+// Optimized in-memory entry (25 bytes vs 49 bytes original)
+// Stores ~6.8 hours of data at 30s intervals with 20KB buffer
 typedef struct __attribute__((packed)) {
-    int64_t timestamp;
-    uint32_t total_pings;
-    uint32_t successful_pings;
-    uint32_t min_latency_ms;
-    uint32_t max_latency_ms;
-    uint32_t avg_latency_ms;
+    int64_t timestamp;          // 8 bytes - Unix timestamp (ms)
+    // Gateway stats (8 bytes)
+    uint8_t gw_total;           // Max 30 pings per 30s period
+    uint8_t gw_success;
+    uint16_t gw_min_ms;
+    uint16_t gw_max_ms;
+    uint16_t gw_avg_ms;
+    // Internet stats (8 bytes)
+    uint8_t inet_total;
+    uint8_t inet_success;
+    uint16_t inet_min_ms;
+    uint16_t inet_max_ms;
+    uint16_t inet_avg_ms;
+    // Metadata (1 byte)
     uint8_t retry_count;
-} nvs_entry_t;
+} mem_entry_t;
+
+// Static buffer - 20KB allows ~819 entries (~6.8 hours at 30s intervals)
+#define MEM_QUEUE_SIZE 800
+static mem_entry_t s_buffer[MEM_QUEUE_SIZE];
 
 static struct {
     uint32_t head;          // Index of oldest entry
@@ -32,52 +37,6 @@ static struct {
     SemaphoreHandle_t mutex;
     bool initialized;
 } s_queue;
-
-static void make_entry_key(uint32_t index, char *key, size_t key_size)
-{
-    snprintf(key, key_size, "e_%05lu", (unsigned long)(index % UPLOAD_QUEUE_MAX_ENTRIES));
-}
-
-static esp_err_t load_queue_state(void)
-{
-    nvs_handle_t handle;
-    esp_err_t err = nvs_open(NVS_NAMESPACE, NVS_READONLY, &handle);
-    if (err == ESP_ERR_NVS_NOT_FOUND) {
-        // First time - initialize empty queue
-        s_queue.head = 0;
-        s_queue.tail = 0;
-        s_queue.count = 0;
-        return ESP_OK;
-    }
-    if (err != ESP_OK) return err;
-
-    nvs_get_u32(handle, KEY_HEAD, &s_queue.head);
-    nvs_get_u32(handle, KEY_TAIL, &s_queue.tail);
-    nvs_get_u32(handle, KEY_COUNT, &s_queue.count);
-
-    nvs_close(handle);
-
-    ESP_LOGI(TAG, "Loaded queue state: head=%lu, tail=%lu, count=%lu",
-             (unsigned long)s_queue.head, (unsigned long)s_queue.tail,
-             (unsigned long)s_queue.count);
-
-    return ESP_OK;
-}
-
-static esp_err_t save_queue_state(void)
-{
-    nvs_handle_t handle;
-    esp_err_t err = nvs_open(NVS_NAMESPACE, NVS_READWRITE, &handle);
-    if (err != ESP_OK) return err;
-
-    nvs_set_u32(handle, KEY_HEAD, s_queue.head);
-    nvs_set_u32(handle, KEY_TAIL, s_queue.tail);
-    nvs_set_u32(handle, KEY_COUNT, s_queue.count);
-    nvs_commit(handle);
-
-    nvs_close(handle);
-    return ESP_OK;
-}
 
 esp_err_t upload_queue_init(void)
 {
@@ -91,14 +50,14 @@ esp_err_t upload_queue_init(void)
         return ESP_ERR_NO_MEM;
     }
 
-    esp_err_t err = load_queue_state();
-    if (err != ESP_OK) {
-        vSemaphoreDelete(s_queue.mutex);
-        return err;
-    }
-
+    // Initialize empty queue
+    s_queue.head = 0;
+    s_queue.tail = 0;
+    s_queue.count = 0;
     s_queue.initialized = true;
-    ESP_LOGI(TAG, "Upload queue initialized with %lu entries", (unsigned long)s_queue.count);
+
+    ESP_LOGI(TAG, "In-memory upload queue initialized (capacity: %d entries, %lu bytes)",
+             MEM_QUEUE_SIZE, (unsigned long)(MEM_QUEUE_SIZE * sizeof(mem_entry_t)));
 
     return ESP_OK;
 }
@@ -124,53 +83,44 @@ esp_err_t upload_queue_push(const period_stats_t *stats)
     }
 
     // If queue is full, drop oldest entry
-    if (s_queue.count >= UPLOAD_QUEUE_MAX_ENTRIES) {
+    if (s_queue.count >= MEM_QUEUE_SIZE) {
         ESP_LOGW(TAG, "Queue full, dropping oldest entry");
-        s_queue.head = (s_queue.head + 1) % UPLOAD_QUEUE_MAX_ENTRIES;
+        s_queue.head = (s_queue.head + 1) % MEM_QUEUE_SIZE;
         s_queue.count--;
     }
 
-    // Prepare NVS entry
-    nvs_entry_t entry = {
-        .timestamp = stats->timestamp,
-        .total_pings = stats->total_pings,
-        .successful_pings = stats->successful_pings,
-        .min_latency_ms = stats->min_latency_ms,
-        .max_latency_ms = stats->max_latency_ms,
-        .avg_latency_ms = stats->avg_latency_ms,
-        .retry_count = 0
-    };
+    // Pack stats into optimized entry
+    mem_entry_t *entry = &s_buffer[s_queue.tail];
+    entry->timestamp = stats->timestamp;
 
-    // Write to NVS
-    char key[16];
-    make_entry_key(s_queue.tail, key, sizeof(key));
+    // Gateway - clamp to uint8/uint16 ranges
+    entry->gw_total = (stats->gateway.total_pings > 255) ? 255 : stats->gateway.total_pings;
+    entry->gw_success = (stats->gateway.successful_pings > 255) ? 255 : stats->gateway.successful_pings;
+    entry->gw_min_ms = (stats->gateway.min_latency_ms > 65535) ? 65535 : stats->gateway.min_latency_ms;
+    entry->gw_max_ms = (stats->gateway.max_latency_ms > 65535) ? 65535 : stats->gateway.max_latency_ms;
+    entry->gw_avg_ms = (stats->gateway.avg_latency_ms > 65535) ? 65535 : stats->gateway.avg_latency_ms;
 
-    nvs_handle_t handle;
-    esp_err_t err = nvs_open(NVS_NAMESPACE, NVS_READWRITE, &handle);
-    if (err != ESP_OK) {
-        xSemaphoreGive(s_queue.mutex);
-        return err;
-    }
+    // Internet
+    entry->inet_total = (stats->internet.total_pings > 255) ? 255 : stats->internet.total_pings;
+    entry->inet_success = (stats->internet.successful_pings > 255) ? 255 : stats->internet.successful_pings;
+    entry->inet_min_ms = (stats->internet.min_latency_ms > 65535) ? 65535 : stats->internet.min_latency_ms;
+    entry->inet_max_ms = (stats->internet.max_latency_ms > 65535) ? 65535 : stats->internet.max_latency_ms;
+    entry->inet_avg_ms = (stats->internet.avg_latency_ms > 65535) ? 65535 : stats->internet.avg_latency_ms;
 
-    err = nvs_set_blob(handle, key, &entry, sizeof(entry));
-    if (err == ESP_OK) {
-        s_queue.tail = (s_queue.tail + 1) % UPLOAD_QUEUE_MAX_ENTRIES;
-        s_queue.count++;
-        save_queue_state();
-        nvs_commit(handle);
-    }
+    entry->retry_count = 0;
 
-    nvs_close(handle);
+    s_queue.tail = (s_queue.tail + 1) % MEM_QUEUE_SIZE;
+    s_queue.count++;
 
     ESP_LOGD(TAG, "Pushed entry, queue count: %lu", (unsigned long)s_queue.count);
 
     xSemaphoreGive(s_queue.mutex);
-    return err;
+    return ESP_OK;
 }
 
-esp_err_t upload_queue_peek(queue_entry_t *entry)
+esp_err_t upload_queue_peek(queue_entry_t *out)
 {
-    if (!s_queue.initialized || !entry) return ESP_ERR_INVALID_STATE;
+    if (!s_queue.initialized || !out) return ESP_ERR_INVALID_STATE;
 
     if (xSemaphoreTake(s_queue.mutex, portMAX_DELAY) != pdTRUE) {
         return ESP_ERR_TIMEOUT;
@@ -181,33 +131,24 @@ esp_err_t upload_queue_peek(queue_entry_t *entry)
         return ESP_ERR_NOT_FOUND;
     }
 
-    char key[16];
-    make_entry_key(s_queue.head, key, sizeof(key));
+    // Unpack from optimized entry
+    mem_entry_t *entry = &s_buffer[s_queue.head];
 
-    nvs_handle_t handle;
-    esp_err_t err = nvs_open(NVS_NAMESPACE, NVS_READONLY, &handle);
-    if (err != ESP_OK) {
-        xSemaphoreGive(s_queue.mutex);
-        return err;
-    }
-
-    nvs_entry_t nvs_entry;
-    size_t len = sizeof(nvs_entry);
-    err = nvs_get_blob(handle, key, &nvs_entry, &len);
-    nvs_close(handle);
-
-    if (err == ESP_OK) {
-        entry->stats.timestamp = nvs_entry.timestamp;
-        entry->stats.total_pings = nvs_entry.total_pings;
-        entry->stats.successful_pings = nvs_entry.successful_pings;
-        entry->stats.min_latency_ms = nvs_entry.min_latency_ms;
-        entry->stats.max_latency_ms = nvs_entry.max_latency_ms;
-        entry->stats.avg_latency_ms = nvs_entry.avg_latency_ms;
-        entry->retry_count = nvs_entry.retry_count;
-    }
+    out->stats.timestamp = entry->timestamp;
+    out->stats.gateway.total_pings = entry->gw_total;
+    out->stats.gateway.successful_pings = entry->gw_success;
+    out->stats.gateway.min_latency_ms = entry->gw_min_ms;
+    out->stats.gateway.max_latency_ms = entry->gw_max_ms;
+    out->stats.gateway.avg_latency_ms = entry->gw_avg_ms;
+    out->stats.internet.total_pings = entry->inet_total;
+    out->stats.internet.successful_pings = entry->inet_success;
+    out->stats.internet.min_latency_ms = entry->inet_min_ms;
+    out->stats.internet.max_latency_ms = entry->inet_max_ms;
+    out->stats.internet.avg_latency_ms = entry->inet_avg_ms;
+    out->retry_count = entry->retry_count;
 
     xSemaphoreGive(s_queue.mutex);
-    return err;
+    return ESP_OK;
 }
 
 esp_err_t upload_queue_pop(void)
@@ -223,22 +164,9 @@ esp_err_t upload_queue_pop(void)
         return ESP_ERR_NOT_FOUND;
     }
 
-    // Erase the entry from NVS
-    char key[16];
-    make_entry_key(s_queue.head, key, sizeof(key));
-
-    nvs_handle_t handle;
-    esp_err_t err = nvs_open(NVS_NAMESPACE, NVS_READWRITE, &handle);
-    if (err == ESP_OK) {
-        nvs_erase_key(handle, key);  // Ignore error if key doesn't exist
-        nvs_commit(handle);
-        nvs_close(handle);
-    }
-
-    // Update queue state
-    s_queue.head = (s_queue.head + 1) % UPLOAD_QUEUE_MAX_ENTRIES;
+    // Just advance the head pointer
+    s_queue.head = (s_queue.head + 1) % MEM_QUEUE_SIZE;
     s_queue.count--;
-    save_queue_state();
 
     ESP_LOGD(TAG, "Popped entry, queue count: %lu", (unsigned long)s_queue.count);
 
@@ -259,30 +187,10 @@ esp_err_t upload_queue_mark_retry(void)
         return ESP_ERR_NOT_FOUND;
     }
 
-    char key[16];
-    make_entry_key(s_queue.head, key, sizeof(key));
+    s_buffer[s_queue.head].retry_count++;
 
-    nvs_handle_t handle;
-    esp_err_t err = nvs_open(NVS_NAMESPACE, NVS_READWRITE, &handle);
-    if (err != ESP_OK) {
-        xSemaphoreGive(s_queue.mutex);
-        return err;
-    }
-
-    nvs_entry_t nvs_entry;
-    size_t len = sizeof(nvs_entry);
-    err = nvs_get_blob(handle, key, &nvs_entry, &len);
-    if (err == ESP_OK) {
-        nvs_entry.retry_count++;
-        err = nvs_set_blob(handle, key, &nvs_entry, sizeof(nvs_entry));
-        if (err == ESP_OK) {
-            nvs_commit(handle);
-        }
-    }
-
-    nvs_close(handle);
     xSemaphoreGive(s_queue.mutex);
-    return err;
+    return ESP_OK;
 }
 
 size_t upload_queue_count(void)
@@ -297,4 +205,36 @@ size_t upload_queue_count(void)
         count = 0;
     }
     return count;
+}
+
+size_t upload_queue_adjust_timestamps(int64_t boot_time_ms)
+{
+    if (!s_queue.initialized) return 0;
+
+    if (xSemaphoreTake(s_queue.mutex, portMAX_DELAY) != pdTRUE) {
+        return 0;
+    }
+
+    size_t adjusted = 0;
+
+    // Iterate through all entries in the ring buffer
+    uint32_t idx = s_queue.head;
+    for (uint32_t i = 0; i < s_queue.count; i++) {
+        mem_entry_t *entry = &s_buffer[idx];
+
+        // Only adjust if timestamp looks like uptime (< 1 year in ms)
+        // Real Unix timestamps would be > 1.7 trillion (year 2024+)
+        if (entry->timestamp < 31536000000LL) {  // < 1 year in ms
+            entry->timestamp = boot_time_ms + entry->timestamp;
+            adjusted++;
+        }
+
+        idx = (idx + 1) % MEM_QUEUE_SIZE;
+    }
+
+    ESP_LOGI(TAG, "Adjusted %lu timestamps with boot_time=%lld",
+             (unsigned long)adjusted, boot_time_ms);
+
+    xSemaphoreGive(s_queue.mutex);
+    return adjusted;
 }

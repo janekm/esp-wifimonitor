@@ -1,9 +1,11 @@
 -- WiFi Monitor Statistics Database Schema
 
--- Stats table: stores 30-second period statistics
+-- Stats table: stores 30-second period statistics per target
+-- target can be 'gateway' (router) or 'internet' (external)
 CREATE TABLE IF NOT EXISTS stats (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     device_id TEXT NOT NULL,
+    target TEXT NOT NULL DEFAULT 'internet',
     timestamp INTEGER NOT NULL,
     period_seconds INTEGER NOT NULL DEFAULT 30,
     total_pings INTEGER NOT NULL,
@@ -15,8 +17,8 @@ CREATE TABLE IF NOT EXISTS stats (
     created_at TEXT DEFAULT CURRENT_TIMESTAMP
 );
 
--- Index for efficient querying by device and time
-CREATE INDEX IF NOT EXISTS idx_stats_device_time ON stats(device_id, timestamp DESC);
+-- Index for efficient querying by device, target and time
+CREATE INDEX IF NOT EXISTS idx_stats_device_target_time ON stats(device_id, target, timestamp DESC);
 
 -- Index for querying recent stats
 CREATE INDEX IF NOT EXISTS idx_stats_timestamp ON stats(timestamp DESC);

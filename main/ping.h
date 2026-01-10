@@ -4,6 +4,13 @@
 #include <stdint.h>
 #include <stdbool.h>
 
+// Ping target identifiers
+typedef enum {
+    PING_TARGET_GATEWAY = 0,
+    PING_TARGET_INTERNET = 1,
+    PING_TARGET_COUNT
+} ping_target_t;
+
 /**
  * Ping statistics structure
  */
@@ -16,11 +23,12 @@ typedef struct {
 } ping_stats_t;
 
 /**
- * Initialize the ping module
- * @param target_ip IP address to ping (e.g., "8.8.8.8" for Google DNS)
+ * Initialize ping for both gateway and internet targets
+ * Gateway IP is auto-detected from DHCP
+ * @param internet_ip IP address for internet check (e.g., "8.8.8.8")
  * @return ESP_OK on success
  */
-esp_err_t ping_init(const char *target_ip);
+esp_err_t ping_init_dual(const char *internet_ip);
 
 /**
  * Stop and cleanup ping module
@@ -28,19 +36,32 @@ esp_err_t ping_init(const char *target_ip);
 void ping_deinit(void);
 
 /**
- * Get current ping statistics
+ * Get current ping statistics for a target
+ * @param target Which target to get stats for
  * @param stats Pointer to stats structure to fill
  */
-void ping_get_stats(ping_stats_t *stats);
+void ping_get_stats(ping_target_t target, ping_stats_t *stats);
 
 /**
  * Get success ratio as 0-255 value for graph display
  * Uses a rolling window of recent pings
+ * @param target Which target to get ratio for
  */
-uint8_t ping_get_success_ratio_u8(void);
+uint8_t ping_get_success_ratio_u8(ping_target_t target);
 
 /**
  * Get latency as 0-255 value for graph display
- * Maps 0-500ms to 0-255 range
+ * Maps 0-500ms to 0-255 range (inverted: low latency = high value)
+ * @param target Which target to get latency for
  */
-uint8_t ping_get_latency_u8(void);
+uint8_t ping_get_latency_u8(ping_target_t target);
+
+/**
+ * Get the gateway IP address string (after init)
+ */
+const char* ping_get_gateway_ip(void);
+
+/**
+ * Get target name string
+ */
+const char* ping_get_target_name(ping_target_t target);

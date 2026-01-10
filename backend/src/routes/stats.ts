@@ -3,6 +3,31 @@ import { Env } from '../middleware/auth';
 
 const stats = new Hono<{ Bindings: Env }>();
 
+// Helper function to insert stats for a target
+async function insertTargetStats(
+  db: D1Database,
+  deviceId: string,
+  target: string,
+  timestamp: number,
+  periodSeconds: number,
+  targetStats: { total_pings: number; successful_pings: number; success_rate: number; latency?: { min_ms?: number; max_ms?: number; avg_ms?: number } }
+) {
+  const { total_pings, successful_pings, success_rate, latency } = targetStats;
+  const minLatency = latency?.min_ms ?? null;
+  const maxLatency = latency?.max_ms ?? null;
+  const avgLatency = latency?.avg_ms ?? null;
+
+  await db.prepare(`
+    INSERT INTO stats (device_id, target, timestamp, period_seconds, total_pings,
+                       successful_pings, success_rate, min_latency_ms,
+                       max_latency_ms, avg_latency_ms)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `).bind(
+    deviceId, target, timestamp, periodSeconds, total_pings,
+    successful_pings, success_rate, minLatency, maxLatency, avgLatency
+  ).run();
+}
+
 // POST /api/v1/stats - Upload stats from device
 stats.post('/', async (c) => {
   const deviceId = c.req.header('X-Device-ID');
@@ -18,31 +43,32 @@ stats.post('/', async (c) => {
     return c.json({ error: 'Invalid JSON body' }, 400);
   }
 
-  // Validate required fields
-  const { timestamp, period_seconds, total_pings, successful_pings, success_rate, latency } = body;
+  const { timestamp, period_seconds, gateway, internet, total_pings, successful_pings, success_rate, latency } = body;
 
-  if (typeof timestamp !== 'number' || typeof total_pings !== 'number' ||
-      typeof successful_pings !== 'number') {
-    return c.json({ error: 'Missing or invalid required fields' }, 400);
+  if (typeof timestamp !== 'number') {
+    return c.json({ error: 'Missing or invalid timestamp' }, 400);
   }
 
   const periodSeconds = period_seconds || 30;
-  const successRate = success_rate ?? (total_pings > 0 ? successful_pings / total_pings : 0);
-  const minLatency = latency?.min_ms ?? null;
-  const maxLatency = latency?.max_ms ?? null;
-  const avgLatency = latency?.avg_ms ?? null;
 
   try {
-    // Insert stats record
-    await c.env.DB.prepare(`
-      INSERT INTO stats (device_id, timestamp, period_seconds, total_pings,
-                         successful_pings, success_rate, min_latency_ms,
-                         max_latency_ms, avg_latency_ms)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-    `).bind(
-      deviceId, timestamp, periodSeconds, total_pings,
-      successful_pings, successRate, minLatency, maxLatency, avgLatency
-    ).run();
+    // Check if this is the new dual-target format or legacy single-target format
+    if (gateway && internet) {
+      // New dual-target format
+      await insertTargetStats(c.env.DB, deviceId, 'gateway', timestamp, periodSeconds, gateway);
+      await insertTargetStats(c.env.DB, deviceId, 'internet', timestamp, periodSeconds, internet);
+    } else if (typeof total_pings === 'number' && typeof successful_pings === 'number') {
+      // Legacy single-target format (backwards compatibility)
+      const successRate = success_rate ?? (total_pings > 0 ? successful_pings / total_pings : 0);
+      await insertTargetStats(c.env.DB, deviceId, 'internet', timestamp, periodSeconds, {
+        total_pings,
+        successful_pings,
+        success_rate: successRate,
+        latency
+      });
+    } else {
+      return c.json({ error: 'Missing required stats data (gateway/internet or total_pings/successful_pings)' }, 400);
+    }
 
     // Update or insert device record
     await c.env.DB.prepare(`
@@ -68,12 +94,13 @@ stats.post('/', async (c) => {
 // GET /api/v1/stats - Get stats for a device
 stats.get('/', async (c) => {
   const deviceId = c.req.query('device_id');
+  const target = c.req.query('target'); // 'gateway', 'internet', or omit for both
   const limit = Math.min(parseInt(c.req.query('limit') || '100'), 1000);
   const since = c.req.query('since'); // Unix timestamp in ms
 
   try {
     let query = `
-      SELECT device_id, timestamp, period_seconds, total_pings,
+      SELECT device_id, target, timestamp, period_seconds, total_pings,
              successful_pings, success_rate, min_latency_ms,
              max_latency_ms, avg_latency_ms, created_at
       FROM stats
@@ -86,6 +113,11 @@ stats.get('/', async (c) => {
       params.push(deviceId);
     }
 
+    if (target) {
+      conditions.push('target = ?');
+      params.push(target);
+    }
+
     if (since) {
       conditions.push('timestamp >= ?');
       params.push(parseInt(since));
@@ -95,7 +127,7 @@ stats.get('/', async (c) => {
       query += ' WHERE ' + conditions.join(' AND ');
     }
 
-    query += ' ORDER BY timestamp DESC LIMIT ?';
+    query += ' ORDER BY created_at DESC, target LIMIT ?';
     params.push(limit);
 
     const result = await c.env.DB.prepare(query).bind(...params).all();
@@ -114,6 +146,7 @@ stats.get('/', async (c) => {
 // GET /api/v1/stats/summary - Get aggregated summary
 stats.get('/summary', async (c) => {
   const deviceId = c.req.query('device_id');
+  const target = c.req.query('target'); // 'gateway', 'internet', or omit for per-target breakdown
   const hours = Math.min(parseInt(c.req.query('hours') || '24'), 168); // Max 7 days
   const sinceTimestamp = Date.now() - (hours * 60 * 60 * 1000);
 
@@ -121,6 +154,7 @@ stats.get('/summary', async (c) => {
     let query = `
       SELECT
         device_id,
+        target,
         COUNT(*) as period_count,
         SUM(total_pings) as total_pings,
         SUM(successful_pings) as successful_pings,
@@ -140,7 +174,12 @@ stats.get('/summary', async (c) => {
       params.push(deviceId);
     }
 
-    query += ' GROUP BY device_id';
+    if (target) {
+      query += ' AND target = ?';
+      params.push(target);
+    }
+
+    query += ' GROUP BY device_id, target';
 
     const result = await c.env.DB.prepare(query).bind(...params).all();
 
