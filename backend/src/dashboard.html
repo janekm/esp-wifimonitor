@@ -376,12 +376,136 @@
             letter-spacing: 2px;
         }
 
+        /* Settings button */
+        .settings-btn {
+            border-color: var(--magenta);
+            color: var(--magenta);
+        }
+
+        .settings-btn:hover {
+            background: var(--magenta);
+            color: var(--dark);
+            box-shadow: 0 0 20px var(--magenta);
+        }
+
+        /* Modal */
+        .modal-overlay {
+            display: none;
+            position: fixed;
+            top: 0;
+            left: 0;
+            width: 100%;
+            height: 100%;
+            background: rgba(0, 0, 0, 0.85);
+            z-index: 2000;
+            justify-content: center;
+            align-items: center;
+        }
+
+        .modal-overlay.open {
+            display: flex;
+        }
+
+        .modal {
+            background: var(--darker);
+            border: 1px solid var(--cyan);
+            min-width: 400px;
+            max-width: 90%;
+            position: relative;
+            clip-path: polygon(0 0, calc(100% - 20px) 0, 100% 20px, 100% 100%, 20px 100%, 0 calc(100% - 20px));
+        }
+
+        .modal::before {
+            content: '';
+            position: absolute;
+            top: 0;
+            left: 0;
+            right: 0;
+            height: 2px;
+            background: linear-gradient(90deg, var(--cyan), var(--magenta));
+            box-shadow: 0 0 10px var(--cyan);
+        }
+
+        .modal-header {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            padding: 20px;
+            border-bottom: 1px solid var(--grid);
+        }
+
+        .modal-title {
+            font-family: 'Orbitron', sans-serif;
+            font-size: 1.2rem;
+            color: var(--cyan);
+            text-transform: uppercase;
+            letter-spacing: 3px;
+        }
+
+        .modal-close {
+            background: transparent;
+            border: none;
+            color: var(--magenta);
+            font-size: 1.5rem;
+            cursor: pointer;
+            padding: 0;
+            clip-path: none;
+        }
+
+        .modal-close:hover {
+            color: var(--red);
+            background: transparent;
+            box-shadow: none;
+        }
+
+        .modal-body {
+            padding: 20px;
+        }
+
+        .modal-footer {
+            padding: 20px;
+            border-top: 1px solid var(--grid);
+            display: flex;
+            gap: 10px;
+            justify-content: flex-end;
+        }
+
+        .modal-footer button.secondary {
+            border-color: var(--grid);
+            color: var(--grid);
+        }
+
+        .modal-footer button.secondary:hover {
+            background: var(--grid);
+            color: var(--dark);
+        }
+
+        .form-group {
+            margin-bottom: 15px;
+        }
+
+        .form-group label {
+            display: block;
+            margin-bottom: 8px;
+        }
+
+        .form-group input[type="password"],
+        .form-group input[type="text"] {
+            width: 100%;
+        }
+
+        .form-group input[type="checkbox"] {
+            margin-right: 8px;
+            accent-color: var(--cyan);
+        }
+
         /* Responsive */
         @media (max-width: 768px) {
             h1 { font-size: 1.5rem; letter-spacing: 4px; }
             .charts-container { grid-template-columns: 1fr; }
             .controls { flex-direction: column; align-items: stretch; }
             .status { margin-left: 0; justify-content: center; }
+            .modal { min-width: 90%; }
         }
     </style>
 </head>
@@ -394,10 +518,6 @@
 
         <div class="controls">
             <div class="control-group">
-                <label>API Key:</label>
-                <input type="password" id="apiKey" placeholder="Enter API key..." style="width: 280px;">
-            </div>
-            <div class="control-group">
                 <label>Hours:</label>
                 <select id="timeRange">
                     <option value="1">1 Hour</option>
@@ -408,9 +528,36 @@
                 </select>
             </div>
             <button onclick="loadData()">Refresh Data</button>
+            <button onclick="openSettings()" class="settings-btn">Settings</button>
             <div class="status">
                 <span class="status-dot" id="statusDot"></span>
                 <span id="statusText">Initializing...</span>
+            </div>
+        </div>
+
+        <!-- Settings Modal -->
+        <div class="modal-overlay" id="settingsModal">
+            <div class="modal">
+                <div class="modal-header">
+                    <span class="modal-title">Settings</span>
+                    <button class="modal-close" onclick="closeSettings()">&times;</button>
+                </div>
+                <div class="modal-body">
+                    <div class="form-group">
+                        <label for="apiKeyInput">API Key</label>
+                        <input type="password" id="apiKeyInput" placeholder="Enter your API key...">
+                    </div>
+                    <div class="form-group">
+                        <label>
+                            <input type="checkbox" id="showApiKey" onchange="toggleApiKeyVisibility()">
+                            Show API key
+                        </label>
+                    </div>
+                </div>
+                <div class="modal-footer">
+                    <button onclick="saveSettings()">Save</button>
+                    <button onclick="closeSettings()" class="secondary">Cancel</button>
+                </div>
             </div>
         </div>
 
@@ -474,6 +621,60 @@
     <script>
         let successChart, latencyChart;
         const API_BASE = window.location.origin;
+        const STORAGE_KEY = 'netwatch_api_key';
+
+        // Settings functions
+        function getApiKey() {
+            return localStorage.getItem(STORAGE_KEY) || '';
+        }
+
+        function setApiKey(key) {
+            if (key) {
+                localStorage.setItem(STORAGE_KEY, key);
+            } else {
+                localStorage.removeItem(STORAGE_KEY);
+            }
+        }
+
+        function openSettings() {
+            document.getElementById('apiKeyInput').value = getApiKey();
+            document.getElementById('showApiKey').checked = false;
+            document.getElementById('apiKeyInput').type = 'password';
+            document.getElementById('settingsModal').classList.add('open');
+        }
+
+        function closeSettings() {
+            document.getElementById('settingsModal').classList.remove('open');
+        }
+
+        function saveSettings() {
+            const apiKey = document.getElementById('apiKeyInput').value.trim();
+            setApiKey(apiKey);
+            closeSettings();
+            if (apiKey) {
+                loadData();
+            }
+        }
+
+        function toggleApiKeyVisibility() {
+            const input = document.getElementById('apiKeyInput');
+            const checkbox = document.getElementById('showApiKey');
+            input.type = checkbox.checked ? 'text' : 'password';
+        }
+
+        // Close modal on overlay click
+        document.addEventListener('click', (e) => {
+            if (e.target.id === 'settingsModal') {
+                closeSettings();
+            }
+        });
+
+        // Close modal on Escape key
+        document.addEventListener('keydown', (e) => {
+            if (e.key === 'Escape') {
+                closeSettings();
+            }
+        });
 
         // Chart.js default styling
         Chart.defaults.color = '#00f0ff';
@@ -582,11 +783,11 @@
         }
 
         async function loadData() {
-            const apiKey = document.getElementById('apiKey').value;
+            const apiKey = getApiKey();
             const hours = document.getElementById('timeRange').value;
 
             if (!apiKey) {
-                setStatus(false, 'API key required');
+                setStatus(false, 'Set API key in Settings');
                 return;
             }
 
@@ -723,9 +924,16 @@
         // Initialize
         initCharts();
 
+        // Load data on startup if API key exists
+        if (getApiKey()) {
+            loadData();
+        } else {
+            setStatus(false, 'Set API key in Settings');
+        }
+
         // Auto-refresh every 30 seconds if API key is set
         setInterval(() => {
-            if (document.getElementById('apiKey').value) {
+            if (getApiKey()) {
                 loadData();
             }
         }, 30000);
